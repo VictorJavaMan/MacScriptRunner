@@ -381,18 +381,29 @@ final class ScriptLibrary: ObservableObject {
         let newProcess = Process()
         let pipe = Pipe()
         let newInputPipe = Pipe()
-        newProcess.executableURL = launch.executable
-        newProcess.arguments = launch.arguments
+        // macOS script(1) supplies a controlling PTY, including /dev/tty and
+        // terminal echo control used by password prompts. argv is not shell-expanded.
+        newProcess.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        newProcess.arguments = ["-q", "-F", "/dev/null", launch.executable.path] + launch.arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["TERM"] = "xterm-256color"
+        environment["COLUMNS"] = "120"
+        environment["LINES"] = "40"
+        environment["NO_COLOR"] = "1"
+        environment["FORCE_COLOR"] = "0"
+        newProcess.environment = environment
         newProcess.currentDirectoryURL = script.url.deletingLastPathComponent()
         newProcess.standardOutput = pipe
         newProcess.standardError = pipe
         newProcess.standardInput = newInputPipe
 
+        let screen = TerminalScreenBuffer()
+        let commandHeader = outputsByScriptID[script.id] ?? ""
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            let text = String(decoding: data, as: UTF8.self)
-            Task { @MainActor [weak self] in self?.appendOutput(text, for: script.id) }
+            let text = screen.consume(data)
+            Task { @MainActor [weak self] in self?.setOutput(commandHeader + text, for: script.id) }
         }
 
         newProcess.terminationHandler = { [weak self, weak newProcess] _ in
@@ -435,7 +446,7 @@ final class ScriptLibrary: ObservableObject {
     func stopRunningScript() {
         guard let process, process.isRunning, let runningScriptID else { return }
         appendOutput("\n[Остановка процесса…]\n", for: runningScriptID)
-        process.interrupt()
+        sendTerminalKey("\u{03}")
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak process] in
             if process?.isRunning == true { process?.terminate() }
         }
@@ -452,12 +463,15 @@ final class ScriptLibrary: ObservableObject {
     }
 
     func sendInput(_ input: String) {
+        sendTerminalKey(input + "\n")
+    }
+
+    func sendTerminalKey(_ value: String) {
         guard process?.isRunning == true, let inputPipe else { return }
-        let line = input + "\n"
-        guard let data = line.data(using: .utf8) else { return }
+        guard let data = value.data(using: .utf8) else { return }
         do {
             try inputPipe.fileHandleForWriting.write(contentsOf: data)
-            if let runningScriptID { appendOutput("\(input)\n", for: runningScriptID) }
+            // PTY echoes normal input itself; never copy passwords into the log.
         } catch {
             if let runningScriptID {
                 appendOutput("\n[Не удалось отправить ввод: \(error.localizedDescription)]\n", for: runningScriptID)

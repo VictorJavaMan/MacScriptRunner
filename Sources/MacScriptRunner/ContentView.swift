@@ -507,6 +507,8 @@ private struct TerminalOutputView: View {
     @AppStorage("terminalFontSize") private var terminalFontSize = 13.0
     @AppStorage("terminalLineWrapping") private var terminalLineWrapping = true
     @State private var terminalInput = ""
+    @State private var secureTerminalInput = false
+    @State private var showingTerminalKeys = false
     @State private var showingArguments = false
     @State private var didCopyOutput = false
     @FocusState private var inputIsFocused: Bool
@@ -603,12 +605,35 @@ private struct TerminalOutputView: View {
             HStack(spacing: 8) {
                 Image(systemName: "chevron.right")
                     .foregroundStyle(model.isSelectedScriptRunning ? Color.accentColor : Color.secondary.opacity(0.45))
-                TextField("Введите ответ для скрипта…", text: $terminalInput)
+                Group {
+                    if secureTerminalInput {
+                        SecureField("Пароль или секрет…", text: $terminalInput)
+                    } else {
+                        TextField("Введите ответ для скрипта…", text: $terminalInput)
+                    }
+                }
                     .textFieldStyle(.plain)
                     .font(.system(size: terminalFontSize, design: .monospaced))
                     .focused($inputIsFocused)
                     .disabled(!model.isSelectedScriptRunning)
                     .onSubmit { sendTerminalInput() }
+                Button {
+                    secureTerminalInput.toggle()
+                    inputIsFocused = true
+                } label: {
+                    Image(systemName: secureTerminalInput ? "eye.slash" : "eye")
+                }
+                .buttonStyle(.borderless)
+                .help("Скрывать ввод в поле (для паролей)")
+                Button {
+                    showingTerminalKeys.toggle()
+                } label: {
+                    Image(systemName: showingTerminalKeys ? "keyboard.chevron.compact.down" : "keyboard")
+                }
+                .buttonStyle(.borderless)
+                .help(showingTerminalKeys ? "Скрыть управляющие клавиши" : "Показать управляющие клавиши")
+                .accessibilityLabel("Управляющие клавиши")
+                .accessibilityValue(showingTerminalKeys ? "Развёрнуты" : "Свёрнуты")
                 Button { sendTerminalInput() } label: {
                     Image(systemName: "arrow.up.circle.fill")
                 }
@@ -619,6 +644,24 @@ private struct TerminalOutputView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(.bar)
+            if showingTerminalKeys {
+            HStack(spacing: 10) {
+                Button("Enter") { sendTerminalInput() }
+                terminalKey("↑", value: "\u{1B}[A")
+                terminalKey("↓", value: "\u{1B}[B")
+                terminalKey("←", value: "\u{1B}[D")
+                terminalKey("→", value: "\u{1B}[C")
+                terminalKey("Tab", value: "\t")
+                terminalKey("Пробел", value: " ")
+                terminalKey("Ctrl+C", value: "\u{03}")
+                terminalKey("Ctrl+D", value: "\u{04}")
+                Spacer(minLength: 0)
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .disabled(!model.isSelectedScriptRunning)
+            }
         }
         .onChange(of: model.runningScriptID) { _, scriptID in
             if scriptID != nil { inputIsFocused = true }
@@ -648,6 +691,14 @@ private struct TerminalOutputView: View {
         model.sendInput(terminalInput)
         terminalInput = ""
         inputIsFocused = true
+    }
+
+    private func terminalKey(_ title: String, value: String) -> some View {
+        Button(title) {
+            guard model.isSelectedScriptRunning else { return }
+            model.sendTerminalKey(value)
+            inputIsFocused = true
+        }
     }
 
     private var outputWithoutServiceLines: String {
