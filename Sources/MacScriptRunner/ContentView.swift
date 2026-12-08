@@ -590,6 +590,23 @@ private struct TerminalOutputView: View {
                 .font(.system(size: 12, design: .monospaced))
                 .disabled(model.selectedScriptID == nil || model.isSelectedScriptRunning)
                 .help("Только параметры, без имени скрипта. Значения с пробелами заключайте в кавычки. Сохраняются для каждого скрипта.")
+                Menu {
+                    Button("Без аргументов") {
+                        if let id = model.selectedScriptID { model.setArguments("", for: id) }
+                    }
+                    if let id = model.selectedScriptID {
+                        let history = model.argumentHistory(for: id).filter { !$0.isEmpty }
+                        if !history.isEmpty {
+                            Divider()
+                            ForEach(history, id: \.self) { value in
+                                Button(value) { model.setArguments(value, for: id) }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("История", systemImage: "clock.arrow.circlepath")
+                }
+                .disabled(model.selectedScriptID == nil || model.isSelectedScriptRunning)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -781,17 +798,27 @@ private struct TerminalOutputTextView: NSViewRepresentable {
 
         guard textView.string != text else { return }
         let selectedRange = textView.selectedRange()
+        let previousOrigin = scrollView.contentView.bounds.origin
         let visibleBottom = scrollView.contentView.bounds.maxY
         let documentHeight = textView.bounds.height
         let shouldFollowOutput = documentHeight - visibleBottom < 40
 
         textView.string = text
-        textView.setSelectedRange(NSRange(
-            location: min(selectedRange.location, textView.string.utf16.count),
-            length: 0
-        ))
-        if shouldFollowOutput || selectedRange.length == 0 {
+        let length = textView.string.utf16.count
+        let location = min(selectedRange.location, length)
+        textView.setSelectedRange(NSRange(location: location, length: min(selectedRange.length, length - location)))
+        // Recompute document geometry before scrolling after a terminal redraw/clear.
+        if let layout = textView.layoutManager, let container = textView.textContainer {
+            layout.ensureLayout(for: container)
+            let height = max(scrollView.contentSize.height, ceil(layout.usedRect(for: container).maxY + textView.textContainerInset.height * 2))
+            textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
+        }
+        if shouldFollowOutput && selectedRange.length == 0 {
             textView.scrollToEndOfDocument(nil)
+        } else {
+            let maxY = max(0, textView.frame.height - scrollView.contentSize.height)
+            scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: min(maxY, max(0, previousOrigin.y))))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
     }
 

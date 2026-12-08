@@ -59,6 +59,22 @@ final class ScriptLibrary: ObservableObject {
     private let folderPathsKey = "scriptsFolderPaths"
     private let notesKey = "scriptNotes"
     private let argumentsKey = "scriptArguments"
+    private let argumentHistoryKey = "scriptArgumentHistory"
+
+    func argumentHistory(for id: String) -> [String] {
+        (defaults.dictionary(forKey: argumentHistoryKey) as? [String: [String]])?[id] ?? []
+    }
+
+    private func rememberArguments(for id: String) {
+        let value = arguments(for: id)
+        var all = defaults.dictionary(forKey: argumentHistoryKey) as? [String: [String]] ?? [:]
+        var history = all[id] ?? []
+        history.removeAll { $0 == value }
+        history.insert(value, at: 0)
+        all[id] = Array(history.prefix(20))
+        defaults.set(all, forKey: argumentHistoryKey)
+        objectWillChange.send()
+    }
 
     func arguments(for id: String) -> String {
         (defaults.dictionary(forKey: argumentsKey) as? [String: String])?[id] ?? ""
@@ -277,6 +293,11 @@ final class ScriptLibrary: ObservableObject {
     func scriptWasRenamed(from oldURL: URL, to newURL: URL) {
         let oldID = oldURL.path
         let newID = newURL.path
+        var histories = defaults.dictionary(forKey: argumentHistoryKey) as? [String: [String]] ?? [:]
+        if let history = histories.removeValue(forKey: oldID) {
+            histories[newID] = history
+            defaults.set(histories, forKey: argumentHistoryKey)
+        }
         var savedArguments = defaults.dictionary(forKey: argumentsKey) as? [String: String] ?? [:]
         if let value = savedArguments.removeValue(forKey: oldID) {
             savedArguments[newID] = value
@@ -429,6 +450,7 @@ final class ScriptLibrary: ObservableObject {
 
         do {
             try newProcess.run()
+            rememberArguments(for: script.id)
             process = newProcess
             outputPipe = pipe
             inputPipe = newInputPipe

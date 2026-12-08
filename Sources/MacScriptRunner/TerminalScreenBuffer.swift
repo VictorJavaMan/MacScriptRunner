@@ -6,6 +6,7 @@ final class TerminalScreenBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var bytes = Data()
     private var lines: [[Unicode.Scalar]] = [[]]
+    private var scrollback: [String] = []
     private var row = 0
     private var column = 0
     private var state = 0 // text, escape, CSI, OSC, OSC-escape
@@ -29,7 +30,7 @@ final class TerminalScreenBuffer: @unchecked Sendable {
         let text = decoded ?? String(decoding: bytes, as: UTF8.self)
         bytes = tail > 0 ? Data(bytes.suffix(tail)) : Data()
         for scalar in text.unicodeScalars { accept(scalar) }
-        return lines.map { String(String.UnicodeScalarView($0)) }.joined(separator: "\n")
+        return (scrollback + lines.map { String(String.UnicodeScalarView($0)) }).joined(separator: "\n")
     }
 
     private func accept(_ scalar: Unicode.Scalar) {
@@ -99,7 +100,15 @@ final class TerminalScreenBuffer: @unchecked Sendable {
                 for index in 0..<min(column + 1, lines[row].count) { lines[row][index] = " " }
             } else if column < lines[row].count { lines[row].removeSubrange(column...) }
         case "J":
-            if first == 2 || first == 3 { lines = [[]]; row = 0; column = 0 }
+            if first == 2 {
+                // clear(1) clears the active screen, not the application's result log.
+                var previous = lines.map { String(String.UnicodeScalarView($0)) }
+                while previous.last?.isEmpty == true { previous.removeLast() }
+                scrollback.append(contentsOf: previous)
+                lines = [[]]; row = 0; column = 0
+            } else if first == 3 {
+                // Do not allow a subprocess to erase the persisted result history.
+            }
             else if first == 0 {
                 if column < lines[row].count { lines[row].removeSubrange(column...) }
                 if row + 1 < lines.count { lines.removeSubrange((row + 1)...) }
