@@ -786,11 +786,16 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         textView.string = text
         scrollView.documentView = textView
         configureWrapping(textView: textView, scrollView: scrollView)
+        context.coordinator.observeScrolling(in: scrollView)
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? MiddleClickTextView else { return }
+        let coordinator = context.coordinator
+        let shouldFollowOutput = coordinator.followsOutput
+        coordinator.isUpdating = true
+        defer { coordinator.isUpdating = false }
         context.coordinator.onMiddleClickCopy = onMiddleClickCopy
         textView.middleClickAction = context.coordinator.didCopyLine
         textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -799,9 +804,6 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         guard textView.string != text else { return }
         let selectedRange = textView.selectedRange()
         let previousOrigin = scrollView.contentView.bounds.origin
-        let visibleBottom = scrollView.contentView.bounds.maxY
-        let documentHeight = textView.bounds.height
-        let shouldFollowOutput = documentHeight - visibleBottom < 40
 
         textView.string = text
         let length = textView.string.utf16.count
@@ -814,7 +816,10 @@ private struct TerminalOutputTextView: NSViewRepresentable {
             textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
         }
         if shouldFollowOutput && selectedRange.length == 0 {
-            textView.scrollToEndOfDocument(nil)
+            // Scroll the viewport, not the selection/caret (which may be elsewhere).
+            let bottom = max(0, textView.frame.height - scrollView.contentSize.height)
+            scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: bottom))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         } else {
             let maxY = max(0, textView.frame.height - scrollView.contentSize.height)
             scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: min(maxY, max(0, previousOrigin.y))))
@@ -837,11 +842,30 @@ private struct TerminalOutputTextView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject {
         var onMiddleClickCopy: () -> Void
+        private weak var scrollView: NSScrollView?
+        var followsOutput = true
+        var isUpdating = false
 
         init(onMiddleClickCopy: @escaping () -> Void) {
             self.onMiddleClickCopy = onMiddleClickCopy
+            super.init()
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
+
+        func observeScrolling(in scrollView: NSScrollView) {
+            self.scrollView = scrollView
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+        }
+
+        @objc private func viewportChanged() {
+            guard !isUpdating, let scrollView, let document = scrollView.documentView else { return }
+            // User scrolling to the bottom reattaches even when no new output arrives.
+            let distance = document.frame.height - scrollView.contentView.bounds.maxY
+            followsOutput = distance <= 24
         }
 
         func didCopyLine() {
