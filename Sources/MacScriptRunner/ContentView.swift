@@ -812,7 +812,8 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         // Recompute document geometry before scrolling after a terminal redraw/clear.
         if let layout = textView.layoutManager, let container = textView.textContainer {
             layout.ensureLayout(for: container)
-            let height = max(scrollView.contentSize.height, ceil(layout.usedRect(for: container).maxY + textView.textContainerInset.height * 2))
+            let lastLine = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+            let height = max(scrollView.contentSize.height, ceil(lastLine + textView.textContainerInset.height * 2))
             textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
         }
         if shouldFollowOutput && selectedRange.length == 0 {
@@ -820,6 +821,7 @@ private struct TerminalOutputTextView: NSViewRepresentable {
             let bottom = max(0, textView.frame.height - scrollView.contentSize.height)
             scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: bottom))
             scrollView.reflectScrolledClipView(scrollView.contentView)
+            coordinator.scheduleFollow()
         } else {
             let maxY = max(0, textView.frame.height - scrollView.contentSize.height)
             scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: min(maxY, max(0, previousOrigin.y))))
@@ -847,6 +849,7 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         private weak var scrollView: NSScrollView?
         var followsOutput = true
         var isUpdating = false
+        private var followScheduled = false
 
         init(onMiddleClickCopy: @escaping () -> Void) {
             self.onMiddleClickCopy = onMiddleClickCopy
@@ -863,9 +866,42 @@ private struct TerminalOutputTextView: NSViewRepresentable {
 
         @objc private func viewportChanged() {
             guard !isUpdating, let scrollView, let document = scrollView.documentView else { return }
+            // Text layout can change clip bounds after updateNSView has returned.
+            // Only a user scroll may detach the viewport from the live tail.
+            guard let event = NSApp.currentEvent,
+                  event.type == .scrollWheel || event.type == .leftMouseDragged else { return }
             // User scrolling to the bottom reattaches even when no new output arrives.
             let distance = document.frame.height - scrollView.contentView.bounds.maxY
             followsOutput = distance <= 24
+        }
+
+        func scheduleFollow() {
+            guard !followScheduled else { return }
+            followScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.followScheduled = false
+                self.followToBottom()
+            }
+        }
+
+        private func followToBottom() {
+            guard followsOutput, let scrollView,
+                  let textView = scrollView.documentView as? NSTextView,
+                  textView.selectedRange().length == 0,
+                  let layout = textView.layoutManager, let container = textView.textContainer else { return }
+            isUpdating = true
+            defer { isUpdating = false }
+            scrollView.layoutSubtreeIfNeeded()
+            layout.ensureLayout(for: container)
+            // Include the extra editable line after a trailing newline; usedRect alone omits it.
+            let lastLine = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+            let height = max(scrollView.contentView.bounds.height, ceil(lastLine + textView.textContainerInset.height * 2))
+            textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
+            let bottom = max(0, textView.bounds.maxY - scrollView.contentView.bounds.height)
+            let target = NSPoint(x: scrollView.contentView.bounds.minX, y: bottom)
+            scrollView.contentView.scroll(to: target)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
 
         func didCopyLine() {
