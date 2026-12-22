@@ -30,6 +30,7 @@ private struct PersistedTerminalState: Codable {
     var outputs: [String: String]
     var terminationStatuses: [String: Int32]
     var lastRunDates: [String: Date]?
+    var completionDates: [String: Date]?
 }
 
 @MainActor
@@ -53,6 +54,12 @@ final class ScriptLibrary: ObservableObject {
     private var outputsByScriptID: [String: String] = [:]
     private var terminationStatusesByScriptID: [String: Int32] = [:]
     private var lastRunDatesByScriptID: [String: Date] = [:]
+    private var completionDatesByScriptID: [String: Date] = [:]
+
+    var selectedCompletionDate: Date? {
+        guard let id = selectedScriptID, terminationStatus != nil, runningScriptID != id else { return nil }
+        return completionDatesByScriptID[id]
+    }
     private var persistenceTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
     private let folderKey = "scriptsFolderPath"
@@ -335,6 +342,9 @@ final class ScriptLibrary: ObservableObject {
         if let lastRunDate = lastRunDatesByScriptID.removeValue(forKey: oldID) {
             lastRunDatesByScriptID[newID] = lastRunDate
         }
+        if let date = completionDatesByScriptID.removeValue(forKey: oldID) {
+            completionDatesByScriptID[newID] = date
+        }
         if selectedScriptID == oldID { selectedScriptID = newID }
         savePersistedOutputs()
         reload()
@@ -370,6 +380,7 @@ final class ScriptLibrary: ObservableObject {
         guard runningScriptID != id else { return }
         outputsByScriptID.removeValue(forKey: id)
         terminationStatusesByScriptID.removeValue(forKey: id)
+        completionDatesByScriptID.removeValue(forKey: id)
         outputEvents.send(.replaced(scriptID: id, text: nil))
         updateDisplayedOutput()
         savePersistedOutputs()
@@ -390,6 +401,7 @@ final class ScriptLibrary: ObservableObject {
         launch.arguments += extraArguments
         selectedScriptID = script.id
         lastRunDatesByScriptID[script.id] = Date()
+        completionDatesByScriptID.removeValue(forKey: script.id)
         terminationStatusesByScriptID.removeValue(forKey: script.id)
         setOutput(
             "$ \(([launch.executable.path] + launch.arguments).map(Self.quoteArgument).joined(separator: " "))\n\n",
@@ -429,11 +441,13 @@ final class ScriptLibrary: ObservableObject {
 
         newProcess.terminationHandler = { [weak self, weak newProcess] _ in
             let status = newProcess?.terminationStatus ?? -1
+            let completedAt = Date()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 pipe.fileHandleForReading.readabilityHandler = nil
                 self.appendOutput("\n\n[Процесс завершён с кодом \(status)]\n", for: script.id)
                 self.terminationStatusesByScriptID[script.id] = status
+                self.completionDatesByScriptID[script.id] = completedAt
                 self.objectWillChange.send()
                 if self.selectedScriptID == script.id { self.terminationStatus = status }
                 self.scheduleOutputPersistence()
@@ -458,6 +472,7 @@ final class ScriptLibrary: ObservableObject {
         } catch {
             appendOutput("Ошибка запуска: \(error.localizedDescription)\n", for: script.id)
             terminationStatusesByScriptID[script.id] = -1
+            completionDatesByScriptID[script.id] = Date()
             outputEvents.send(.finished(scriptID: script.id, status: -1))
             updateDisplayedOutput()
             scheduleOutputPersistence()
@@ -478,6 +493,7 @@ final class ScriptLibrary: ObservableObject {
         if let selectedScriptID {
             outputsByScriptID.removeValue(forKey: selectedScriptID)
             terminationStatusesByScriptID.removeValue(forKey: selectedScriptID)
+            completionDatesByScriptID.removeValue(forKey: selectedScriptID)
             outputEvents.send(.replaced(scriptID: selectedScriptID, text: nil))
         }
         updateDisplayedOutput()
@@ -581,6 +597,7 @@ final class ScriptLibrary: ObservableObject {
         outputsByScriptID = state.outputs
         terminationStatusesByScriptID = state.terminationStatuses
         lastRunDatesByScriptID = state.lastRunDates ?? [:]
+        completionDatesByScriptID = state.completionDates ?? [:]
     }
 
     private func scheduleOutputPersistence() {
@@ -597,7 +614,8 @@ final class ScriptLibrary: ObservableObject {
         let state = PersistedTerminalState(
             outputs: outputsByScriptID,
             terminationStatuses: terminationStatusesByScriptID,
-            lastRunDates: lastRunDatesByScriptID
+            lastRunDates: lastRunDatesByScriptID,
+            completionDates: completionDatesByScriptID
         )
         do {
             try FileManager.default.createDirectory(

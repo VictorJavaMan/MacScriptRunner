@@ -516,8 +516,20 @@ private struct TerminalOutputView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label(statusText, systemImage: statusIcon)
-                    .foregroundStyle(statusColor)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(statusText, systemImage: statusIcon)
+                        .foregroundStyle(statusColor)
+                    if !model.isSelectedScriptRunning,
+                       model.terminationStatus != nil,
+                       let id = model.selectedScriptID,
+                       let script = model.script(withID: id),
+                       let date = model.lastRunDate(for: script) {
+                        Text(date, format: .dateTime.day().month().hour().minute())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(date.formatted(date: .complete, time: .complete))
+                    }
+                }
                 Spacer()
                 if didCopyOutput {
                     Label("Скопировано", systemImage: "checkmark.circle.fill")
