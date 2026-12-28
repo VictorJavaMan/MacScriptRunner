@@ -49,6 +49,7 @@ final class ScriptLibrary: ObservableObject {
     let outputEvents = PassthroughSubject<ScriptOutputEvent, Never>()
 
     private var process: Process?
+    private(set) var terminalCursor: Int?
     private var outputPipe: Pipe?
     private var inputPipe: Pipe?
     private var outputsByScriptID: [String: String] = [:]
@@ -398,6 +399,7 @@ final class ScriptLibrary: ObservableObject {
         }
         stopRunningScript()
         var launch = launchCommand(for: script.url)
+        terminalCursor = nil
         launch.arguments += extraArguments
         selectedScriptID = script.id
         lastRunDatesByScriptID[script.id] = Date()
@@ -435,8 +437,12 @@ final class ScriptLibrary: ObservableObject {
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            let text = screen.consume(data)
-            Task { @MainActor [weak self] in self?.setOutput(commandHeader + text, for: script.id) }
+            let snapshot = screen.consume(data)
+            Task { @MainActor [weak self] in
+                guard let self, self.outputPipe === pipe else { return }
+                self.terminalCursor = snapshot.cursor.map { commandHeader.utf16.count + $0 }
+                self.setOutput(commandHeader + snapshot.text, for: script.id)
+            }
         }
 
         newProcess.terminationHandler = { [weak self, weak newProcess] _ in

@@ -626,6 +626,8 @@ private struct TerminalOutputView: View {
             }
             TerminalOutputTextView(
                 text: model.output,
+                cursor: model.isSelectedScriptRunning ? model.terminalCursor : nil,
+                scriptID: model.selectedScriptID,
                 fontSize: terminalFontSize,
                 wrapsLines: terminalLineWrapping,
                 onMiddleClickCopy: showCopyConfirmation
@@ -769,6 +771,8 @@ private struct TerminalOutputView: View {
 
 private struct TerminalOutputTextView: NSViewRepresentable {
     let text: String
+    let cursor: Int?
+    let scriptID: String?
     let fontSize: Double
     let wrapsLines: Bool
     let onMiddleClickCopy: () -> Void
@@ -799,45 +803,31 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         scrollView.documentView = textView
         configureWrapping(textView: textView, scrollView: scrollView)
         context.coordinator.observeScrolling(in: scrollView)
+        context.coordinator.scheduleFollow()
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? MiddleClickTextView else { return }
         let coordinator = context.coordinator
-        let shouldFollowOutput = coordinator.followsOutput
-        coordinator.isUpdating = true
-        defer { coordinator.isUpdating = false }
-        context.coordinator.onMiddleClickCopy = onMiddleClickCopy
-        textView.middleClickAction = context.coordinator.didCopyLine
-        textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        configureWrapping(textView: textView, scrollView: scrollView)
-
-        guard textView.string != text else { return }
-        let selectedRange = textView.selectedRange()
-        let previousOrigin = scrollView.contentView.bounds.origin
-
-        textView.string = text
-        let length = textView.string.utf16.count
-        let location = min(selectedRange.location, length)
-        textView.setSelectedRange(NSRange(location: location, length: min(selectedRange.length, length - location)))
-        // Recompute document geometry before scrolling after a terminal redraw/clear.
-        if let layout = textView.layoutManager, let container = textView.textContainer {
-            layout.ensureLayout(for: container)
-            let lastLine = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
-            let height = max(scrollView.contentSize.height, ceil(lastLine + textView.textContainerInset.height * 2))
-            textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
+        let switched = coordinator.scriptID != scriptID
+        if switched {
+            coordinator.scriptID = scriptID
+            coordinator.followsOutput = true
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
         }
-        if shouldFollowOutput && selectedRange.length == 0 {
-            // Scroll the viewport, not the selection/caret (which may be elsewhere).
-            let bottom = max(0, textView.frame.height - scrollView.contentSize.height)
-            scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: bottom))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+        coordinator.onMiddleClickCopy = onMiddleClickCopy
+        let changedStyle = coordinator.fontSize != fontSize || coordinator.wraps != wrapsLines
+        if changedStyle {
+            coordinator.fontSize = fontSize
+            coordinator.wraps = wrapsLines
+            textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            configureWrapping(textView: textView, scrollView: scrollView)
+        }
+        if switched || changedStyle || coordinator.cursor != cursor || coordinator.pendingText != text {
+            coordinator.cursor = cursor
+            coordinator.pendingText = text
             coordinator.scheduleFollow()
-        } else {
-            let maxY = max(0, textView.frame.height - scrollView.contentSize.height)
-            scrollView.contentView.scroll(to: NSPoint(x: previousOrigin.x, y: min(maxY, max(0, previousOrigin.y))))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
     }
 
@@ -860,7 +850,12 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         var onMiddleClickCopy: () -> Void
         private weak var scrollView: NSScrollView?
         var followsOutput = true
+        var cursor: Int?
+        var scriptID: String?
         var isUpdating = false
+        var fontSize: Double?
+        var wraps: Bool?
+        var pendingText: String?
         private var followScheduled = false
 
         init(onMiddleClickCopy: @escaping () -> Void) {
@@ -890,30 +885,55 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         func scheduleFollow() {
             guard !followScheduled else { return }
             followScheduled = true
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(32)) { [weak self] in
                 guard let self else { return }
                 self.followScheduled = false
-                self.followToBottom()
+                self.render()
             }
         }
 
-        private func followToBottom() {
-            guard followsOutput, let scrollView,
-                  let textView = scrollView.documentView as? NSTextView,
-                  textView.selectedRange().length == 0,
-                  let layout = textView.layoutManager, let container = textView.textContainer else { return }
+        private func render() {
+            guard let scrollView, let view = scrollView.documentView as? NSTextView,
+                  let storage = view.textStorage, let layout = view.layoutManager,
+                  let container = view.textContainer else { return }
             isUpdating = true
             defer { isUpdating = false }
+            let clip = scrollView.contentView
+            let origin = clip.bounds.origin
+            let selection = view.selectedRange()
+            if let text = pendingText, view.string != text {
+                // Keep unchanged lines and their layout intact across PTY redraws.
+                let prefix = view.string.commonPrefix(with: text, options: .literal)
+                let start = prefix.utf16.count
+                storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
+                                          with: (text as NSString).substring(from: start))
+                let location = min(selection.location, storage.length)
+                view.setSelectedRange(NSRange(location: location, length: min(selection.length, storage.length - location)))
+            }
             scrollView.layoutSubtreeIfNeeded()
             layout.ensureLayout(for: container)
-            // Include the extra editable line after a trailing newline; usedRect alone omits it.
-            let lastLine = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
-            let height = max(scrollView.contentView.bounds.height, ceil(lastLine + textView.textContainerInset.height * 2))
-            textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
-            let bottom = max(0, textView.bounds.maxY - scrollView.contentView.bounds.height)
-            let target = NSPoint(x: scrollView.contentView.bounds.minX, y: bottom)
-            scrollView.contentView.scroll(to: target)
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+            let end = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+            let height = max(clip.bounds.height, ceil(end + view.textContainerInset.height * 2))
+            if abs(view.frame.height - height) > 0.5 {
+                view.setFrameSize(NSSize(width: view.frame.width, height: height))
+            }
+            let bottom = max(0, height - clip.bounds.height)
+            var y = min(bottom, max(0, origin.y))
+            if followsOutput && selection.length == 0 {
+                if let cursor, cursor >= 0, cursor < storage.length {
+                    let glyph = layout.glyphIndexForCharacter(at: cursor)
+                    let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                    let top = line.minY + view.textContainerOrigin.y
+                    // Reveal only the part outside the viewport, without recentering.
+                    y = max(0, min(bottom, min(top, max(y, top + line.height - clip.bounds.height))))
+                } else {
+                    y = bottom
+                }
+            }
+            if abs(clip.bounds.minY - y) > 0.5 || clip.bounds.minX != origin.x {
+                clip.scroll(to: NSPoint(x: origin.x, y: y))
+                scrollView.reflectScrolledClipView(clip)
+            }
         }
 
         func didCopyLine() {

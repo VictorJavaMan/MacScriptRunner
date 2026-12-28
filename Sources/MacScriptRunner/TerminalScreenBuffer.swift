@@ -12,7 +12,7 @@ final class TerminalScreenBuffer: @unchecked Sendable {
     private var state = 0 // text, escape, CSI, OSC, OSC-escape
     private var sequence = ""
 
-    func consume(_ data: Data) -> String {
+    func consume(_ data: Data) -> (text: String, cursor: Int?) {
         lock.lock()
         defer { lock.unlock() }
         bytes.append(data)
@@ -27,10 +27,16 @@ final class TerminalScreenBuffer: @unchecked Sendable {
                 }
             }
         }
-        let text = decoded ?? String(decoding: bytes, as: UTF8.self)
+        let chunk = decoded ?? String(decoding: bytes, as: UTF8.self)
         bytes = tail > 0 ? Data(bytes.suffix(tail)) : Data()
-        for scalar in text.unicodeScalars { accept(scalar) }
-        return (scrollback + lines.map { String(String.UnicodeScalarView($0)) }).joined(separator: "\n")
+        for scalar in chunk.unicodeScalars { accept(scalar) }
+        let rendered = scrollback + lines.map { String(String.UnicodeScalarView($0)) }
+        let text = rendered.joined(separator: "\n")
+        guard row < lines.count - 1 else { return (text, nil) }
+        // NSTextView indexes UTF-16, while the PTY buffer indexes scalars.
+        let start = rendered.prefix(scrollback.count + row).reduce(0) { $0 + $1.utf16.count + 1 }
+        let offset = lines[row].prefix(column).reduce(0) { $0 + $1.utf16.count }
+        return (text, start + offset)
     }
 
     private func accept(_ scalar: Unicode.Scalar) {
