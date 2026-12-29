@@ -905,8 +905,17 @@ private struct TerminalOutputTextView: NSViewRepresentable {
                 // Keep unchanged lines and their layout intact across PTY redraws.
                 let prefix = view.string.commonPrefix(with: text, options: .literal)
                 let start = prefix.utf16.count
+                // Empty storage has no font to inherit when a new session starts.
+                let suffix = NSAttributedString(
+                    string: (text as NSString).substring(from: start),
+                    attributes: [
+                        .font: NSFont.monospacedSystemFont(ofSize: fontSize ?? 13, weight: .regular),
+                        .foregroundColor: NSColor.labelColor,
+                        .ligature: 0
+                    ]
+                )
                 storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
-                                          with: (text as NSString).substring(from: start))
+                                          with: suffix)
                 let location = min(selection.location, storage.length)
                 view.setSelectedRange(NSRange(location: location, length: min(selection.length, storage.length - location)))
             }
