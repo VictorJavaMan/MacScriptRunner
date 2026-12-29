@@ -168,6 +168,7 @@ final class TelegramBot: ObservableObject {
         let messageID: Int
         var isDirty = false
         var stopRequested = false
+        var result: (output: String, status: Int32)?
     }
 
     private enum Keys {
@@ -239,6 +240,7 @@ final class TelegramBot: ObservableObject {
     private var didDropBacklog = false
     /// Last time somebody talked to the bot; the power guard keeps the Mac awake for a while after it.
     private(set) var lastActivity = Date.distantPast
+    private var inputTargets: [Int64: UUID] = [:]
     private var liveRuns: [String: LiveRun] = [:]
     /// Chats waiting for arguments (chat → script path). Persisted so the choice survives restarts.
     private var pendingArguments: [Int64: String] = [:] {
@@ -614,6 +616,7 @@ final class TelegramBot: ObservableObject {
         if trimmed.hasPrefix("/") {
             let word = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
             let command = (word.split(separator: "@").first.map(String.init) ?? word).lowercased()
+            inputTargets[chatID] = nil
             switch command {
             case "/start":
                 pendingArguments[chatID] = nil
@@ -638,13 +641,22 @@ final class TelegramBot: ObservableObject {
                 await sendStatus(chatID: chatID)
             case "/cancel":
                 pendingArguments[chatID] = nil
-                await send(chatID, "Ввод аргументов отменён.")
+                await send(chatID, "Ввод отменён.")
             case "/logout":
                 removeUser(TelegramAuthorizedUser(id: user.id, name: user.displayName))
                 await send(chatID, "Доступ для этого аккаунта отключён. Чтобы вернуться, отправьте код доступа.")
             default:
                 await send(chatID, Self.helpText)
             }
+            return
+        }
+
+        if let target = inputTargets.removeValue(forKey: chatID) {
+            guard let id = runningIDs.first(where: { library.sessionID(for: $0) == target }) else {
+                await send(chatID, "Этот запуск уже завершён. Ответ не отправлен.")
+                return
+            }
+            library.sendInput(text, to: id)
             return
         }
 
@@ -660,8 +672,13 @@ final class TelegramBot: ObservableObject {
             return
         }
 
-        if library.runningScriptID != nil {
-            library.sendInput(text)
+        if runningIDs.count > 1 {
+            await sendStatus(chatID: chatID)
+            await send(chatID, "Выберите «Ответить» и отправьте сообщение ещё раз.")
+            return
+        }
+        if let id = runningIDs.first {
+            library.sendInput(text, to: id)
             return
         }
         await send(chatID, "Сейчас ничего не выполняется. /scripts — список скриптов.")
@@ -763,6 +780,7 @@ final class TelegramBot: ObservableObject {
         case "a":
             await answer(callback)
             guard let script = script(forShortID: argument) else { return }
+            inputTargets[chatID] = nil
             pendingArguments[chatID] = script.id
             let current = library.arguments(for: script.id)
             let currentLine = current.isEmpty ? "сейчас аргументов нет" : "сейчас: <code>\(escape(current))</code>"
@@ -771,9 +789,21 @@ final class TelegramBot: ObservableObject {
         case "o":
             await answer(callback)
             if let script = script(forShortID: argument) { await sendLastOutput(script, chatID: chatID) }
-        case "x":
-            await answer(callback, text: "Останавливаю…")
-            stopRunning(chatID: chatID)
+        case "x", "i":
+            guard let token = UUID(uuidString: argument),
+                  let id = runningIDs.first(where: { library.sessionID(for: $0) == token }) else {
+                await answer(callback, text: "Запуск недоступен. Проверьте /status.")
+                return
+            }
+            if action == "x" {
+                stop(id)
+                await answer(callback, text: "Останавливаю…")
+            } else {
+                pendingArguments[chatID] = nil
+                inputTargets[chatID] = token
+                await answer(callback)
+                await send(chatID, "Ответ для <b>\(escape(URL(fileURLWithPath: id).lastPathComponent))</b> одним сообщением. /cancel — отменить.")
+            }
         default:
             await answer(callback)
         }
@@ -784,9 +814,10 @@ final class TelegramBot: ObservableObject {
     private func sendMenu(chatID: Int64, editing messageID: Int? = nil) async {
         var keyboard: Keyboard = []
         var text = "🖥 <b>\(escape(hostName))</b>\n"
-        if let running = library.runningScriptID.flatMap({ library.script(withID: $0) }) {
+        for id in runningIDs {
+            let running = ScriptItem(url: URL(fileURLWithPath: id))
             text += "⏳ Выполняется: <b>\(escape(running.name))</b>\n"
-            keyboard.append([button("⏹ Остановить \(running.name)", "x")])
+            keyboard.append([button("⏳ \(running.name)", "s:\(Self.shortID(id))")])
         }
         if library.scripts.isEmpty {
             text += "\nСкриптов нет. Добавьте папку со .sh-файлами в настройках MacScriptRunner."
@@ -820,7 +851,7 @@ final class TelegramBot: ObservableObject {
             await sendMenu(chatID: chatID, editing: messageID)
             return
         }
-        let isRunning = library.runningScriptID == script.id
+        let isRunning = library.isRunning(script.id)
         var lines = ["📜 <b>\(escape(script.name))</b>"]
         let note = library.note(for: script)
         if !note.isEmpty { lines.append("<i>\(escape(note))</i>") }
@@ -841,7 +872,7 @@ final class TelegramBot: ObservableObject {
         let sid = Self.shortID(script.id)
         var keyboard: Keyboard = []
         if isRunning {
-            keyboard.append([button("⏹ Остановить", "x")])
+            keyboard += controls(script.id)
         } else {
             keyboard.append([button("▶️ Запустить", "r:\(sid)"), button("⌨️ С аргументами", "a:\(sid)")])
         }
@@ -851,17 +882,24 @@ final class TelegramBot: ObservableObject {
         await show(chatID: chatID, editing: messageID, text: lines.joined(separator: "\n"), keyboard: keyboard)
     }
 
+    private var runningIDs: [String] { library.runningScriptIDs.sorted() }
+
+    private func controls(_ id: String) -> Keyboard {
+        guard let token = library.sessionID(for: id)?.uuidString else { return [] }
+        return [[button("⌨️ Ответить", "i:" + token), button("⏹ Остановить", "x:" + token)]]
+    }
+
     private func sendStatus(chatID: Int64) async {
-        if let running = library.runningScriptID.flatMap({ library.script(withID: $0) }) {
+        if runningIDs.isEmpty { await send(chatID, "Сейчас ничего не выполняется.") }
+        for id in runningIDs {
+            let running = ScriptItem(url: URL(fileURLWithPath: id))
             let output = library.storedOutput(forScriptID: running.id) ?? ""
             await show(
                 chatID: chatID,
                 editing: nil,
                 text: outputText(header: "⏳ <b>\(escape(running.name))</b> выполняется", output: output),
-                keyboard: [[button("⏹ Остановить", "x")]]
+                keyboard: controls(id)
             )
-        } else {
-            await send(chatID, "Сейчас ничего не выполняется. /scripts — список скриптов.")
         }
     }
 
@@ -937,24 +975,34 @@ final class TelegramBot: ObservableObject {
             await send(chatID, "Скрипт не найден. /scripts — обновить список.")
             return
         }
-        if let arguments { library.setArguments(arguments, for: scriptID) }
+        inputTargets[chatID] = nil
+        if library.isRunning(scriptID) {
+            await send(chatID, "Скрипт уже выполняется. /status — проверить.")
+            return
+        }
         if liveRuns[scriptID] != nil { await finishLiveRun(scriptID) }
-        if let error = library.startScript(script) {
+        guard !library.isRunning(scriptID) else { return }
+        if let arguments { library.setArguments(arguments, for: scriptID) }
+        if let error = library.startScript(script, select: false) {
             await send(chatID, "⚠️ \(escape(error))")
             return
         }
         let output = library.storedOutput(forScriptID: scriptID) ?? ""
+        // Capture even a fast command's result before Telegram returns the message ID.
+        liveRuns[scriptID] = LiveRun(chatID: chatID, messageID: 0)
         guard let message = try? await sendMessage(
             chatID,
             outputText(header: "⏳ <b>\(escape(script.name))</b> выполняется…", output: output),
-            keyboard: [[button("⏹ Остановить", "x")]]
+            keyboard: controls(scriptID)
         ) else {
+            liveRuns[scriptID] = nil
             await send(chatID, "Скрипт <b>\(escape(script.name))</b> запущен, но вывод не удалось показать. /status — проверить.")
             return
         }
-        liveRuns[scriptID] = LiveRun(chatID: chatID, messageID: message.messageId)
+        let result = liveRuns[scriptID]?.result
+        liveRuns[scriptID] = LiveRun(chatID: chatID, messageID: message.messageId, result: result)
         // Fast scripts may finish while the message is being sent.
-        if library.runningScriptID != scriptID {
+        if result != nil {
             await finishLiveRun(scriptID)
         } else {
             liveRuns[scriptID]?.isDirty = true
@@ -962,24 +1010,29 @@ final class TelegramBot: ObservableObject {
         }
     }
 
+    private func stop(_ id: String) {
+        liveRuns[id]?.stopRequested = true
+        library.stopRunningScript(id)
+    }
+
     private func stopRunning(chatID: Int64) {
-        if library.runningScriptID == nil {
-            Task { await send(chatID, "Сейчас ничего не выполняется.") }
+        if runningIDs.count == 1, let id = runningIDs.first {
+            stop(id)
         } else {
-            if let runningID = library.runningScriptID { liveRuns[runningID]?.stopRequested = true }
-            library.stopRunningScript()
+            Task { await sendStatus(chatID: chatID) }
         }
     }
 
     private func handleOutputEvent(_ event: ScriptOutputEvent) {
         switch event {
         case let .appended(scriptID, _), let .replaced(scriptID, _):
-            guard liveRuns[scriptID] != nil else { return }
+            guard let run = liveRuns[scriptID], run.messageID != 0, run.result == nil else { return }
             liveRuns[scriptID]?.isDirty = true
             scheduleFlush()
-        case let .finished(scriptID, _):
-            // A restart of the same script also ends the previous process; keep the live message then.
-            guard liveRuns[scriptID] != nil, library.runningScriptID != scriptID else { return }
+        case let .finished(scriptID, status):
+            guard let run = liveRuns[scriptID], run.result == nil else { return }
+            liveRuns[scriptID]?.result = (library.storedOutput(forScriptID: scriptID) ?? "", status)
+            guard run.messageID != 0 else { return }
             Task { await finishLiveRun(scriptID) }
         }
     }
@@ -1000,7 +1053,7 @@ final class TelegramBot: ObservableObject {
 
     private func flushLiveRuns() async {
         for (scriptID, run) in liveRuns where run.isDirty {
-            guard liveRuns[scriptID]?.messageID == run.messageID else { continue }
+            guard liveRuns[scriptID]?.messageID == run.messageID, liveRuns[scriptID]?.result == nil else { continue }
             liveRuns[scriptID]?.isDirty = false
             guard let script = library.script(withID: scriptID) else { continue }
             let output = library.storedOutput(forScriptID: scriptID) ?? ""
@@ -1008,17 +1061,16 @@ final class TelegramBot: ObservableObject {
                 chatID: run.chatID,
                 messageID: run.messageID,
                 text: outputText(header: "⏳ <b>\(escape(script.name))</b> выполняется…", output: output),
-                keyboard: [[button("⏹ Остановить", "x")]]
+                keyboard: controls(scriptID)
             )
         }
     }
 
     private func finishLiveRun(_ scriptID: String) async {
         guard let run = liveRuns.removeValue(forKey: scriptID) else { return }
-        await flushInFlight?.value
-        let output = library.storedOutput(forScriptID: scriptID) ?? ""
+        let output = run.result?.output ?? ""
         let name = library.script(withID: scriptID)?.name ?? URL(fileURLWithPath: scriptID).lastPathComponent
-        let status = library.storedTerminationStatus(forScriptID: scriptID)
+        let status = run.result?.status
         let header: String
         switch run.stopRequested ? nil : status {
         case 0?: header = "✅ <b>\(escape(name))</b> — завершён (код 0)"
@@ -1026,6 +1078,7 @@ final class TelegramBot: ObservableObject {
         case nil: header = "⏹ <b>\(escape(name))</b> — остановлен"
         }
         let sid = Self.shortID(scriptID)
+        await flushInFlight?.value
         await edit(
             chatID: run.chatID,
             messageID: run.messageID,
@@ -1173,7 +1226,7 @@ final class TelegramBot: ObservableObject {
     }
 
     private func scriptButton(_ script: ScriptItem) -> [String: String] {
-        let icon = library.runningScriptID == script.id ? "⏳" : "▶️"
+        let icon = library.isRunning(script.id) ? "⏳" : "▶️"
         return button("\(icon) \(script.name)", "s:\(Self.shortID(script.id))")
     }
 
@@ -1193,7 +1246,7 @@ final class TelegramBot: ObservableObject {
     /scripts — подробный список с группами, аргументами и последним выводом
     /keyboard — показать пульт заново
     Вывод обновляется в сообщении в реальном времени.
-    Пока скрипт работает, любое обычное сообщение отправляется ему в stdin.
+    При нескольких запусках выберите «Ответить» в /status перед отправкой ответа.
     /status — что сейчас выполняется
     /stop — остановить скрипт
     /logout — отключить этот аккаунт

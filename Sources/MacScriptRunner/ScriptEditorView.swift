@@ -89,7 +89,7 @@ struct ScriptEditorView: View {
             statusMessage = "Ошибка: некорректное имя файла"
             return
         }
-        guard model.runningScriptID != currentURL.path else {
+        guard !model.isRunning(currentURL.path) else {
             statusMessage = "Ошибка: сначала остановите скрипт"
             return
         }

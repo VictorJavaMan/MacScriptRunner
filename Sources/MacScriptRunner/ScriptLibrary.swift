@@ -43,22 +43,33 @@ final class ScriptLibrary: ObservableObject {
     @Published var selectedScriptID: String? {
         didSet { updateDisplayedOutput() }
     }
-    @Published private(set) var runningScriptID: String?
+    @Published private(set) var runningScriptIDs: Set<String> = []
     @Published private(set) var output = ScriptLibrary.emptyOutputMessage
     @Published private(set) var terminationStatus: Int32?
     let outputEvents = PassthroughSubject<ScriptOutputEvent, Never>()
 
-    private var process: Process?
-    private(set) var terminalCursor: Int?
-    private var outputPipe: Pipe?
-    private var inputPipe: Pipe?
+    private final class Session {
+        let id = UUID()
+        let process: Process
+        let input: Pipe
+        var cursor: Int?
+        init(_ process: Process, _ input: Pipe) {
+            self.process = process
+            self.input = input
+        }
+    }
+    private var sessions: [String: Session] = [:]
+    func sessionID(for id: String) -> UUID? { sessions[id]?.id }
+    var terminalCursor: Int? { selectedScriptID.flatMap { sessions[$0]?.cursor } }
+    func isRunning(_ id: String) -> Bool { runningScriptIDs.contains(id) }
+
     private var outputsByScriptID: [String: String] = [:]
     private var terminationStatusesByScriptID: [String: Int32] = [:]
     private var lastRunDatesByScriptID: [String: Date] = [:]
     private var completionDatesByScriptID: [String: Date] = [:]
 
     var selectedCompletionDate: Date? {
-        guard let id = selectedScriptID, terminationStatus != nil, runningScriptID != id else { return nil }
+        guard let id = selectedScriptID, terminationStatus != nil, !isRunning(id) else { return nil }
         return completionDatesByScriptID[id]
     }
     private var persistenceTask: Task<Void, Never>?
@@ -98,7 +109,7 @@ final class ScriptLibrary: ObservableObject {
     private let groupsKey = "scriptGroups"
 
     var isSelectedScriptRunning: Bool {
-        selectedScriptID != nil && selectedScriptID == runningScriptID
+        selectedScriptID.map(isRunning) ?? false
     }
 
     init() {
@@ -352,14 +363,14 @@ final class ScriptLibrary: ObservableObject {
     }
 
     func toggle(_ script: ScriptItem) {
-        if runningScriptID == script.id { stopRunningScript() }
+        if isRunning(script.id) { stopRunningScript(script.id) }
         else { run(script) }
     }
 
     func run(_ script: ScriptItem) {
         if let message = startScript(script) {
             let alert = NSAlert()
-            alert.messageText = "Некорректные аргументы"
+            alert.messageText = "Не удалось запустить скрипт"
             alert.informativeText = message
             alert.runModal()
         }
@@ -378,7 +389,7 @@ final class ScriptLibrary: ObservableObject {
     }
 
     func clearOutput(forScriptID id: String) {
-        guard runningScriptID != id else { return }
+        guard !isRunning(id) else { return }
         outputsByScriptID.removeValue(forKey: id)
         terminationStatusesByScriptID.removeValue(forKey: id)
         completionDatesByScriptID.removeValue(forKey: id)
@@ -390,18 +401,17 @@ final class ScriptLibrary: ObservableObject {
 
     /// Starts the script without UI alerts. Returns an error message when arguments are invalid.
     @discardableResult
-    func startScript(_ script: ScriptItem) -> String? {
+    func startScript(_ script: ScriptItem, select: Bool = true) -> String? {
+        guard sessions[script.id] == nil else { return "Скрипт уже выполняется." }
         let extraArguments: [String]
         do {
             extraArguments = try Self.parseArguments(arguments(for: script.id))
         } catch {
             return "Некорректные аргументы: закройте кавычки и не оставляйте обратный слеш в конце строки."
         }
-        stopRunningScript()
         var launch = launchCommand(for: script.url)
-        terminalCursor = nil
         launch.arguments += extraArguments
-        selectedScriptID = script.id
+        if select { selectedScriptID = script.id }
         lastRunDatesByScriptID[script.id] = Date()
         completionDatesByScriptID.removeValue(forKey: script.id)
         terminationStatusesByScriptID.removeValue(forKey: script.id)
@@ -434,47 +444,39 @@ final class ScriptLibrary: ObservableObject {
 
         let screen = TerminalScreenBuffer()
         let commandHeader = outputsByScriptID[script.id] ?? ""
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            let snapshot = screen.consume(data)
-            Task { @MainActor [weak self] in
-                guard let self, self.outputPipe === pipe else { return }
-                self.terminalCursor = snapshot.cursor.map { commandHeader.utf16.count + $0 }
-                self.setOutput(commandHeader + snapshot.text, for: script.id)
-            }
-        }
-
-        newProcess.terminationHandler = { [weak self, weak newProcess] _ in
-            let status = newProcess?.terminationStatus ?? -1
-            let completedAt = Date()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                self.appendOutput("\n\n[Процесс завершён с кодом \(status)]\n", for: script.id)
-                self.terminationStatusesByScriptID[script.id] = status
-                self.completionDatesByScriptID[script.id] = completedAt
-                self.objectWillChange.send()
-                if self.selectedScriptID == script.id { self.terminationStatus = status }
-                self.scheduleOutputPersistence()
-                if self.process === newProcess {
-                    self.runningScriptID = nil
-                    self.process = nil
-                    self.outputPipe = nil
-                    self.inputPipe = nil
-                }
-                // Sent after runningScriptID is cleared so observers see the final state.
-                self.outputEvents.send(.finished(scriptID: script.id, status: status))
-            }
-        }
-
         do {
             try newProcess.run()
             rememberArguments(for: script.id)
-            process = newProcess
-            outputPipe = pipe
-            inputPipe = newInputPipe
-            runningScriptID = script.id
+            sessions[script.id] = Session(newProcess, newInputPipe)
+            runningScriptIDs.insert(script.id)
+            // Drain the PTY before publishing completion, even for short-lived jobs.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                while true {
+                    let data = pipe.fileHandleForReading.availableData
+                    if data.isEmpty { break }
+                    let snapshot = screen.consume(data)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let session = self.sessions[script.id],
+                              session.process === newProcess else { return }
+                        session.cursor = snapshot.cursor.map { commandHeader.utf16.count + $0 }
+                        self.setOutput(commandHeader + snapshot.text, for: script.id)
+                    }
+                }
+                newProcess.waitUntilExit()
+                let status = newProcess.terminationStatus
+                let completedAt = Date()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.sessions[script.id]?.process === newProcess else { return }
+                    self.appendOutput("\n\n[Процесс завершён с кодом \(status)]\n", for: script.id)
+                    self.terminationStatusesByScriptID[script.id] = status
+                    self.completionDatesByScriptID[script.id] = completedAt
+                    if self.selectedScriptID == script.id { self.terminationStatus = status }
+                    self.sessions[script.id] = nil
+                    self.runningScriptIDs.remove(script.id)
+                    self.scheduleOutputPersistence()
+                    self.outputEvents.send(.finished(scriptID: script.id, status: status))
+                }
+            }
         } catch {
             appendOutput("Ошибка запуска: \(error.localizedDescription)\n", for: script.id)
             terminationStatusesByScriptID[script.id] = -1
@@ -482,14 +484,16 @@ final class ScriptLibrary: ObservableObject {
             outputEvents.send(.finished(scriptID: script.id, status: -1))
             updateDisplayedOutput()
             scheduleOutputPersistence()
+            return "Ошибка запуска: \(error.localizedDescription)"
         }
         return nil
     }
 
-    func stopRunningScript() {
-        guard let process, process.isRunning, let runningScriptID else { return }
+    func stopRunningScript(_ id: String? = nil) {
+        guard let runningScriptID = id ?? selectedScriptID,
+              let process = sessions[runningScriptID]?.process, process.isRunning else { return }
         appendOutput("\n[Остановка процесса…]\n", for: runningScriptID)
-        sendTerminalKey("\u{03}")
+        sendTerminalKey("\u{03}", to: runningScriptID)
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak process] in
             if process?.isRunning == true { process?.terminate() }
         }
@@ -506,20 +510,20 @@ final class ScriptLibrary: ObservableObject {
         savePersistedOutputs()
     }
 
-    func sendInput(_ input: String) {
-        sendTerminalKey(input + "\n")
+    func sendInput(_ input: String, to id: String? = nil) {
+        sendTerminalKey(input + "\n", to: id)
     }
 
-    func sendTerminalKey(_ value: String) {
-        guard process?.isRunning == true, let inputPipe else { return }
+    func sendTerminalKey(_ value: String, to id: String? = nil) {
+        guard let runningScriptID = id ?? selectedScriptID, let session = sessions[runningScriptID],
+              session.process.isRunning else { return }
+        let inputPipe = session.input
         guard let data = value.data(using: .utf8) else { return }
         do {
             try inputPipe.fileHandleForWriting.write(contentsOf: data)
             // PTY echoes normal input itself; never copy passwords into the log.
         } catch {
-            if let runningScriptID {
-                appendOutput("\n[Не удалось отправить ввод: \(error.localizedDescription)]\n", for: runningScriptID)
-            }
+            appendOutput("\n[Не удалось отправить ввод: \(error.localizedDescription)]\n", for: runningScriptID)
         }
     }
 

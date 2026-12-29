@@ -38,7 +38,7 @@ struct MacScriptRunnerApp: App {
                     .keyboardShortcut("r", modifiers: .command)
                 Button("Остановить выполняемый скрипт") { model.stopRunningScript() }
                     .keyboardShortcut(".", modifiers: .command)
-                    .disabled(model.runningScriptID == nil)
+                    .disabled(!model.isSelectedScriptRunning)
             }
         }
 

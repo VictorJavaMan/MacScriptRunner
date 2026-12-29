@@ -175,7 +175,7 @@ final class PowerManager: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-        library.$runningScriptID
+        library.$runningScriptIDs
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.tick() }
@@ -245,7 +245,7 @@ final class PowerManager: ObservableObject {
     /// Tells the guard that the Mac must stay awake for now (fresh for ~40 s).
     private func tick() {
         let now = Date()
-        let busy = library.runningScriptID != nil
+        let busy = !library.runningScriptIDs.isEmpty
             || bot.needsNetworkTime
             || now.timeIntervalSince(bot.lastActivity) < 120
             || now.timeIntervalSince(lastWake) < 45

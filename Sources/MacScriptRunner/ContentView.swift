@@ -242,6 +242,22 @@ private struct ScriptGroupRow: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        let runningCount = group.scriptIDs.filter { model.isRunning($0) }.count
+                        if runningCount > 0 {
+                            HStack(spacing: 4) {
+                                Image(systemName: "play.fill")
+                                Text(String(runningCount))
+                            }
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.13), in: Capsule())
+                            .fixedSize()
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("Выполняется скриптов: \(runningCount)")
+                            .help("Выполняется скриптов: \(runningCount)")
+                        }
                         if group.isFavorite {
                             Image(systemName: "star.fill")
                                 .font(.caption)
@@ -363,7 +379,7 @@ private struct ScriptRow: View {
                                 .truncationMode(.middle)
                                 .help(script.url.deletingLastPathComponent().path)
                         }
-                        if model.runningScriptID == script.id {
+                        if model.isRunning(script.id) {
                             Label("Выполняется", systemImage: "play.circle.fill")
                                 .foregroundStyle(Color.accentColor)
                                 .lineLimit(1)
@@ -389,7 +405,7 @@ private struct ScriptRow: View {
                 // Double click runs the script; it is stopped from the terminal toolbar.
                 TapGesture(count: 2).onEnded {
                     model.selectedScriptID = script.id
-                    if model.runningScriptID != script.id { model.run(script) }
+                    if !model.isRunning(script.id) { model.run(script) }
                 }
             )
         }
@@ -438,8 +454,8 @@ private struct ScriptRow: View {
 
     @ViewBuilder
     private var contextMenuItems: some View {
-        if model.runningScriptID == script.id {
-            Button("Остановить", systemImage: "stop.fill") { model.stopRunningScript() }
+        if model.isRunning(script.id) {
+            Button("Остановить", systemImage: "stop.fill") { model.stopRunningScript(script.id) }
         } else {
             Button("Запустить", systemImage: "play.fill") {
                 model.selectedScriptID = script.id
@@ -557,7 +573,7 @@ private struct TerminalOutputView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .disabled(model.output.isEmpty || model.runningScriptID != nil)
+                .disabled(model.output.isEmpty || model.isSelectedScriptRunning)
                 .help("Копировать вывод. Выделенный фрагмент также можно скопировать сочетанием ⌘C")
                 Button {
                     showingArguments.toggle()
@@ -584,7 +600,7 @@ private struct TerminalOutputView: View {
                       ? "Остановить выбранный скрипт (⌘↩)"
                       : "Запустить выбранный скрипт (⌘↩). Также — двойной клик по скрипту в списке.")
                 Button("Очистить") { model.clearOutput() }
-                    .disabled(model.runningScriptID != nil)
+                    .disabled(model.isSelectedScriptRunning)
             }
             .padding(12)
             Divider()
@@ -694,8 +710,10 @@ private struct TerminalOutputView: View {
             .disabled(!model.isSelectedScriptRunning)
             }
         }
-        .onChange(of: model.runningScriptID) { _, scriptID in
-            if scriptID != nil { inputIsFocused = true }
+        .onChange(of: model.selectedScriptID.flatMap { model.sessionID(for: $0) }) { _, session in
+            terminalInput = ""
+            secureTerminalInput = false
+            inputIsFocused = session != nil
         }
     }
 
